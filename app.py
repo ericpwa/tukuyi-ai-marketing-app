@@ -10,6 +10,7 @@ ChatGPT & Gemini 通用生圖提示詞、真實數據 CSV/XLSX 上傳與多格�
 
 import os
 import json
+from math import isfinite
 import streamlit as st
 import pandas as pd
 from datetime import datetime
@@ -315,12 +316,16 @@ with tabs[0]:
 
     col_btn_sync, col_space = st.columns([1, 2])
     with col_btn_sync:
-        if st.button("⚡ 從數據包一鍵代入分析指標", key="btn_sync_p1_data"):
-            st.success("✔ 已成功從數據分析模組同步最新銷售數據！")
+        pull_sales = st.button("⚡ 從數據包一鍵代入分析指標", key="btn_sync_p1_data")
+        if st.session_state.pop("_sales_issue", False):
+            st.warning("讀取失敗或資料不完整，未同步。")
+        if st.session_state.pop("_sales_applied", False):
+            st.success("✔ 已同步營收及盒數；毛利率與淨利率沿用手動設定。")
+    sales_rev = st.session_state.get("_sales_rev", 0)
 
     p1_m1, p1_m2, p1_m3, p1_m4 = st.columns(4)
-    rev_val = p1_m1.text_input("總專案營收 (Revenue)", value=st.session_state.p1_revenue)
-    box_val = p1_m2.text_input("總銷售盒數 (Quantity)", value=st.session_state.p1_boxes)
+    rev_val = p1_m1.text_input("總專案營收 (Revenue)", value=st.session_state.p1_revenue, key=f'revenue_{sales_rev}')
+    box_val = p1_m2.text_input("總銷售盒數 (Quantity)", value=st.session_state.p1_boxes, key=f'boxes_{sales_rev}')
     margin_val = p1_m3.text_input("專案毛利率 (Gross Margin)", value=st.session_state.p1_margin)
     net_val = p1_m4.text_input("營業淨利率 (Net Margin)", value=st.session_state.p1_net_margin)
 
@@ -781,15 +786,17 @@ with tabs[4]:
         help="學員可上傳去識別化後的歷史銷售訂單資料，系統將自動解析指標。"
     )
 
+    sales_read_ok = uploaded_file is None
     if uploaded_file is not None:
         try:
-            if uploaded_file.name.endswith(".csv"):
+            if uploaded_file.name.lower().endswith(".csv"):
                 active_df = pd.read_csv(uploaded_file)
             else:
                 active_df = pd.read_excel(uploaded_file)
+            sales_read_ok = True
             st.success(f"✔ 成功讀取上傳檔案：`{uploaded_file.name}`，共包含 {len(active_df)} 筆訂單紀錄！")
         except Exception as e:
-            st.error(f"檔案解析失敗 ({str(e)})，已切換回土庫驛預設虛擬數據包。")
+            st.error("檔案解析失敗，請檢查檔案格式；已切換回預設虛擬數據包。原始錯誤內容不顯示。")
             active_df = pd.DataFrame(VIRTUAL_SALES_DATA)
     else:
         active_df = pd.DataFrame(VIRTUAL_SALES_DATA)
@@ -800,35 +807,44 @@ with tabs[4]:
     st.markdown("#### 📈 數據洞察儀表板")
     c_m1, c_m2, c_m3 = st.columns(3)
 
-    # 計算指標
-    if "budget_per_box" in active_df.columns:
-        avg_price = active_df["budget_per_box"].mean()
+    # 先驗證再計算；上傳失敗時只展示示例，不可用示例覆蓋手動輸入。
+    sales_valid = sales_read_ok and not active_df.empty and {"qty", "budget_per_box"}.issubset(active_df)
+    if sales_valid:
+        qty = pd.to_numeric(active_df["qty"], errors="coerce")
+        price = pd.to_numeric(active_df["budget_per_box"], errors="coerce")
+        sales_valid = (
+            not pd.api.types.is_bool_dtype(qty) and not pd.api.types.is_bool_dtype(price)
+            and all(isfinite(q) and q >= 0 and q % 1 == 0 for q in qty)
+            and all(isfinite(p) and p >= 0 for p in price)
+        )
+    if sales_valid:
+        total_qty = sum(int(q) for q in qty)
+        total_revenue = sum(int(q) * p for q, p in zip(qty, price))
+        avg_price = sum(price) / len(price)
+        sales_valid = isfinite(total_revenue) and isfinite(avg_price)
+    if sales_valid:
+        c_m1.metric("平均採購盒單價 (AOV)", f"NT$ {avg_price:.0f}")
+        c_m2.metric("分析總銷售量 / 預估總營收", f"{total_qty:,} 盒 / NT$ {total_revenue:,.0f}")
+        if "reorder_next_year" in active_df.columns:
+            reorder_rate = (active_df["reorder_next_year"].astype(str).str.lower() == "yes").mean() * 100
+            c_m3.metric("次年回購再購率", f"{reorder_rate:.1f}%")
+        else:
+            c_m3.metric("次年回購再購率", "未提供")
     else:
-        avg_price = 1180
-
-    if "qty" in active_df.columns:
-        total_qty = active_df["qty"].sum()
-        total_revenue = (active_df["budget_per_box"] * active_df["qty"]).sum() if "budget_per_box" in active_df.columns else total_qty * avg_price
-    else:
-        total_qty = 4120
-        total_revenue = 4860000
-
-    if "reorder_next_year" in active_df.columns:
-        reorder_rate = (active_df["reorder_next_year"].astype(str).str.lower() == "yes").mean() * 100
-    else:
-        reorder_rate = 42.0
-
-    c_m1.metric("平均採購盒單價 (AOV)", f"NT$ {avg_price:.0f}")
-    c_m2.metric("分析總銷售量 / 預估總營收", f"{total_qty:,} 盒 / NT$ {total_revenue:,.0f}")
-    c_m3.metric("次年回購再購率", f"{reorder_rate:.1f}%")
+        st.warning("請提供有效訂單：qty 須為非負整數、budget_per_box 須為非負數，兩欄皆不可空白。")
 
     st.markdown("#### ⚡ 跨模組資料聯動按鈕")
-    if st.button("🔄 將上述數據指標同步至「Phase 01 品牌底蘊與行銷企劃初建」結案數據欄位", key="btn_sync_back_p1"):
+    push_sales = st.button("🔄 將上述數據指標同步至「Phase 01 品牌底蘊與行銷企劃初建」結案數據欄位", key="btn_sync_back_p1")
+    if (pull_sales or push_sales) and not sales_valid:
+        st.session_state["_sales_issue"] = True
+        st.rerun()
+    elif pull_sales or push_sales:
         st.session_state.p1_revenue = f"NT$ {total_revenue:,.0f}"
         st.session_state.p1_boxes = f"{total_qty:,} 盒"
         st.session_state.p1_aov = f"NT$ {avg_price:.0f}"
-        st.session_state.p1_margin = "58.4%"
-        st.success("🎉 已成功將分析數據回填至 Phase 01 的財務損益欄位！請切換至 Phase 01 查看。")
+        st.session_state["_sales_rev"] = sales_rev + 1
+        st.session_state["_sales_applied"] = True
+        st.rerun()
 
     st.markdown("---")
     csv_data = export_virtual_sales_csv()
